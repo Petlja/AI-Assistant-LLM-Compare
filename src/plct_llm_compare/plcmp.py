@@ -120,6 +120,14 @@ def inference(cases: str, model: str, take: int, temperature: float) -> None:
     type=click.Path(exists=True),
     help="The cases YAML whose `# checks:` notes the judge reads (optional).",
 )
+@click.option(
+    "--azure/--openai",
+    default=True,
+    help=(
+        "Send the judge to the Petlja Azure deployment of the same name "
+        "(default), or to api.openai.com. vLLM judges are not affected."
+    ),
+)
 def judge_compare(
     cases: str,
     cases_b: str | None,
@@ -129,6 +137,7 @@ def judge_compare(
     model_b_take: int,
     judge_model: str,
     checks: str | None,
+    azure: bool,
 ) -> None:
     """Compare two sets of pre-generated answers, judged by a third model.
 
@@ -147,6 +156,7 @@ def judge_compare(
             judge_model,
             cases_b_fname=cases_b,
             checks_fname=checks,
+            azure=azure,
         )
     )
 

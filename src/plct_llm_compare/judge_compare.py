@@ -11,9 +11,15 @@ from markdown_it import MarkdownIt
 from pydantic import ValidationError
 from pydantic import TypeAdapter
 from plct_server.ai.client import AiClientFactory
-from plct_server.ai.model_conf import ModelProvider, MODEL_CONFIGS_LIST
+from plct_server.ai.model_conf import ModelConfig, ModelProvider, MODEL_CONFIGS_LIST
 
-from .config import OPENAI_API_KEY, VLLM_URL
+from .config import (
+    AZURE_API_KEY,
+    AZURE_API_VERSION,
+    AZURE_ENDPOINT,
+    OPENAI_API_KEY,
+    VLLM_URL,
+)
 from .models import (
     JudgeCompareCumulativeScores,
     JudgeCompareReconciledResult,
@@ -33,6 +39,42 @@ def _get_model_config(model_name: str):
         if cfg.name == model_name:
             return cfg
     raise ValueError(f"Model '{model_name}' not found in MODEL_CONFIGS_LIST")
+
+
+def _judge_model_config(judge_model: str, azure: bool):
+    """The judge's model config, rerouted to Azure when `azure` is set.
+
+    PLCT-Server registers gpt-5.x for api.openai.com. With `azure` an OpenAI
+    (or default-provider) judge goes to the Azure deployment of the same name
+    instead; a vLLM judge is left alone. A name the registry lacks is fine on
+    Azure: the deployment is what has to exist, and the registry depends on
+    which PLCT-Server branch is checked out (release/0.4.x has lost gpt-5.4).
+    """
+    try:
+        cfg = _get_model_config(judge_model)
+    except ValueError:
+        if not azure:
+            raise
+        cfg = ModelConfig(name=judge_model, type="chat", context_size=128_000)
+    if not azure or cfg.provider == ModelProvider.VLLM:
+        return cfg
+    return cfg.model_copy(update={
+        "provider": ModelProvider.AZURE,
+        "azure_deployment_name": judge_model,
+        "azure_api_version": AZURE_API_VERSION,
+    })
+
+
+def _describe_judge_route(cfg) -> str:
+    """Where the judge's requests go, printed before any of them is sent."""
+    if cfg.provider == ModelProvider.AZURE:
+        return (
+            f"Azure {AZURE_ENDPOINT} (deployment {cfg.azure_deployment_name}, "
+            f"api-version {cfg.azure_api_version})"
+        )
+    if cfg.provider == ModelProvider.VLLM:
+        return f"vLLM {VLLM_URL}"
+    return "OpenAI api.openai.com"
 
 
 # The judge prompt (v2, 2026-09-29; the only one since 2026-09-30, the user):
@@ -366,6 +408,7 @@ async def do_judge_compare(
     judge_model: str,
     cases_b_fname: str | None = None,
     checks_fname: str | None = None,
+    azure: bool = True,
 ) -> None:
     """Judge two sets of pre-generated answers against each other.
 
@@ -373,7 +416,16 @@ async def do_judge_compare(
     take differs. With a second cases file each side keeps its own system
     message, so a system-message change can be compared instead.
     `checks_fname` is the cases YAML whose `# checks:` notes the judge gets.
+    `azure` sends an OpenAI-registered judge to the Azure deployment instead.
     """
+    judge_model_config = _judge_model_config(judge_model, azure)
+    if judge_model_config.provider == ModelProvider.AZURE and not AZURE_API_KEY:
+        raise click.UsageError(
+            "CHATAI_AZURE_API_KEY is not set; set it, or pass --openai to judge "
+            "on api.openai.com."
+        )
+    click.echo(f"Judge {judge_model} via {_describe_judge_route(judge_model_config)}")
+
     case_checks = load_case_checks(checks_fname) if checks_fname else {}
     cases_a_path = Path(cases_a_fname)
     cases_b_path = Path(cases_b_fname) if cases_b_fname else cases_a_path
@@ -391,12 +443,11 @@ async def do_judge_compare(
     client_factory = AiClientFactory(
         default_provider=ModelProvider.OPENAI,
         openai_api_key=OPENAI_API_KEY,
-        azure_api_key=None,
+        azure_api_key=AZURE_API_KEY,
         vllm_api_key="EMPTY",
         vllm_url=VLLM_URL,
+        azure_default_ai_endpoint=AZURE_ENDPOINT,
     )
-
-    judge_model_config = _get_model_config(judge_model)
 
     if single_file:
         click.echo(f"Loaded {len(test_cases_a)} test cases:")
