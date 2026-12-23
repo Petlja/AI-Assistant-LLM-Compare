@@ -1,173 +1,196 @@
-# Comparing AI Assistant Responses Across LLMs
+# AI-Assistant-LLM-Compare
 
-A CLI tool for evaluating and comparing LLM responses to educational prompts. It supports automated model-vs-model comparison judged by a third judge/tutor model, prompt / system-message A/B judging, generating human-annotation files with a side-by-side viewer, calibrating the fine-tuning pipeline's pointwise scorer against human preference, and generating human-evaluation surveys.
+CLI (`plcmp`) for comparing LLM answers to teacher prompts on course lessons:
+run models on a test set, have a judge model compare two sets of answers,
+prepare blind files for human rating, score answers with the fine-tuning
+pipeline's judge for comparison with human verdicts, and build a survey.
 
 ## Setup
 
-Create and activate a Python 3.13+ virtual environment, then install dependencies:
+Requires [uv](https://docs.astral.sh/uv/) and Python 3.13+. Clone
+[PLCT-Server](https://github.com/Petlja/PLCT-Server) next to this repo; it is a
+path dependency and provides the model registry and the lesson context.
+`plcmp calibrate` also needs
+[AI-Assistant-Fine-Tuning](https://github.com/Petlja/AI-Assistant-Fine-Tuning)
+next to this repo, or `AI_ASSISTANT_FINE_TUNING_PATH` set to it.
 
 ```bash
 uv sync
-```
-
-Run the tests with:
-
-```bash
 uv run pytest
 ```
 
-## Usage
+| Variable | Default | Used for |
+|---|---|---|
+| `OPENAI_API_KEY` | | Models on the OpenAI API |
+| `CHATAI_AZURE_API_KEY` | | Judge and scorer on Azure |
+| `CHATAI_AZURE_ENDPOINT` | see `config.py` | Azure endpoint |
+| `VLLM_URL` | `http://localhost:8000/v1` | Models served by vLLM |
+| `PLCT_AI_CTX_URL` | see `config.py` | Lesson context bundle used by `prepare` |
+| `AI_ASSISTANT_FINE_TUNING_PATH` | sibling folder | Fine-tuning repo, for `calibrate` |
 
-The CLI (`plcmp`) has the following commands:
+Model names (`-m`, `--model-a`, `--judge-model`, ...) are looked up in
+PLCT-Server's model registry.
 
-### 0. Define test cases
+## Test cases
 
-Edit `eval/test-cases.yml` to define the test cases. Each entry specifies a case key, course/activity identifiers, activity URL, and the prompt to send to the model.
+A test case file is a YAML list. Each case has `case_key`, `course_key`,
+`activity_key`, `activity_url`, `activity_desc` and `prompt`:
 
-### 1. Prepare
-
-Ensure your virtual environment is activated. Loads test cases from a YAML file, fetches lesson content for each activity, and writes an enriched JSON file with system messages to `eval/output/`.
-
-```bash
-plcmp prepare [-c eval/test-cases.yml]
+```yaml
+- case_key: A1
+  course_key: kurs-sesti
+  activity_key: ee8759b0-069a-40da-87fb-b9518e39fa59
+  activity_url: https://petlja.org/sr-Latn-RS/kurs/368/7/5577
+  activity_desc: Информатика 6 / Python / Променљиве
+  prompt: |
+    Издвој главне концепте из ове лекције.
 ```
 
-### 2. Inference
+- `eval/test-cases.yml`: default set (4 cases)
+- `test.yaml`: 19 cases
+- `eval/test-cases-drafts/`: draft sets in English and Serbian
 
-Run inference for the chosen model. Saves answer text, HTML responses and JSON metadata to `eval/output/`.
+## Commands
 
-```bash
-plcmp inference [-c eval/output/test-cases-sysmsg.json] [-m gpt-4o] [--take 1] [-t 0.5]
-```
+Commands run in order: `prepare`, then `inference` once per model and take,
+then any of `judge_compare`, `human_eval`, `calibrate` and `survey`.
 
-Examples:
+### `plcmp prepare`
 
-```bash
-plcmp inference -m gpt-4o
-plcmp inference -m gpt-4o --take 2
-plcmp inference -m Qwen/Qwen3-14B
-plcmp inference -m Qwen/Qwen3-32B
-```
+Loads test cases, builds each case's system message from the lesson context,
+and writes `<cases dir>/output/<cases name>-sysmsg.json`.
 
-To generate an answer pair from the same model (for judge/human alignment), run two takes at a moderate temperature:
-
-```bash
-plcmp inference -m gpt-4o --take 1 -t 0.7
-plcmp inference -m gpt-4o --take 2 -t 0.7
-```
-
-### 3. Judge Compare
-
-Reads the pre-generated answer files for both sides and sends them to a third model (judge) for comparison. Each pair is judged **twice**, with the A/B order swapped between runs, to cancel out position bias; if the two runs disagree after un-swapping, the final verdict is `Inconsistent` (the judge is order-biased on that pair) rather than a silent tie.
+| Option | Default | Description |
+|---|---|---|
+| `-c, --cases` | `eval/test-cases.yml` | Test case YAML |
 
 ```bash
-plcmp judge_compare [-c eval/output/test-cases-sysmsg.json] [--cases-b FILE] [--model-a gpt-4o-mini] [--model-b gpt-4o] [--model-a-take 1] [--model-b-take 1] [--judge-model gpt-5.2]
+uv run plcmp prepare -c eval/test-cases.yml
 ```
 
-With a single cases file, both sides share a system message and only the model or the take differs:
+### `plcmp inference`
+
+Runs one model on every case and saves `<case>_<take>_<model>.txt`, `.html`
+and `.json` next to the cases file.
+
+| Option | Default | Description |
+|---|---|---|
+| `-c, --cases` | `eval/output/test-cases-sysmsg.json` | `prepare` output |
+| `-m, --model` | `gpt-4o` | Model |
+| `--take` | `1` | Take index for this run |
+| `-t, --temperature` | `0.5` | Sampling temperature |
 
 ```bash
-plcmp judge_compare --model-a gpt-4o-mini --model-b gpt-4o --model-a-take 1 --model-b-take 2 --judge-model gpt-5.2
+uv run plcmp inference -m gpt-4o --take 1 -t 0.7
+uv run plcmp inference -m gpt-4o --take 2 -t 0.7
+uv run plcmp inference -m Qwen/Qwen3-14B
 ```
 
-Pass `--cases-b` to give each side its own system message, and compare the effect of a system-message change instead. Each answer is then judged against the system message it was actually generated under:
+### `plcmp judge_compare`
+
+Sends the saved answers of side A and side B to a judge model. Each pair is
+judged twice with the A/B order swapped. If the two verdicts disagree, the
+result is `Inconsistent`.
+
+With one cases file, both sides share a system message and only the model or
+the take differs. With `--cases-b`, each side is judged against its own system
+message, to compare a system-message change.
+
+| Option | Default | Description |
+|---|---|---|
+| `-c, --cases` | `eval/output/test-cases-sysmsg.json` | `prepare` output for side A (and B) |
+| `--cases-b` | none | Separate `prepare` output for side B |
+| `--model-a` | `gpt-4o-mini` | Side A model |
+| `--model-b` | `gpt-4o` | Side B model |
+| `--model-a-take` | `1` | Side A take |
+| `--model-b-take` | `1` | Side B take |
+| `--judge-model` | `gpt-4o` | Judge model |
+| `--checks` | none | Cases YAML whose `# checks:` comments are passed to the judge as points an answer must cover |
+| `--azure / --openai` | `--azure` | Send the judge to the Azure deployment of the same name, or to the OpenAI API. vLLM judges are not affected. |
+
+Writes next to the cases file:
+
+- `<case>_a<N>_b<M>_<a>_vs_<b>_judge_<judge>.html` / `.json`: per-case result
+- `summary_<run>.txt`: average scores, win rates, position agreement
+- `judge_results_<run>.yml`: per-case verdicts, with A always `--model-a`
 
 ```bash
-plcmp judge_compare \
-  -c eval/output/prepared-v1-sysmsg.json \
-  --cases-b eval/output/prepared-v2-sysmsg.json \
-  --model-a gpt-4o \
-  --model-b gpt-4o \
-  --model-a-take 1 \
-  --model-b-take 2 \
-  --judge-model gpt-5.2
+uv run plcmp judge_compare --model-a gpt-4o --model-b gpt-4o \
+  --model-a-take 1 --model-b-take 2 --judge-model gpt-5.2
 ```
 
-Outputs to the cases file's directory:
+### `plcmp human_eval`
 
-- `<case>_a<N>_b<M>_<a>_vs_<b>_judge_<judge>.html` / `.json` — per-case judge output and full metadata.
-- `summary_<run>.txt` — human-readable totals (average scores, win rates, position agreement).
-- `judge_results_<run>.yml` — per-case verdicts in **canonical** order (A is always `--model-a`/`--model-a-take`), for judge-vs-human alignment work. The human `human_feedback.yml` is blind-shuffled per case, so un-swap it with `assignment.yml` before comparing the two. (`plcmp calibrate` avoids this step by writing in displayed frame instead.)
-
-### 4. Human Evaluation
-
-Generates the artifacts for collecting human pairwise preferences on the same answer pairs the judge compares (used to measure judge/human alignment). Writes three files to `eval/output/human_eval/<pair>/`:
-
-- `human_feedback.yml` — one combined file the annotator fills in by hand (`human_verdict`: `A` / `B` / `Tie`, plus optional `human_notes` per case). Contains no model/take metadata, so the annotator stays blind.
-- `assignment.yml` — the answer key mapping the displayed A/B back to the true (model, take) sources. Do not share it with annotators.
-- `index.html` — a self-contained side-by-side viewer (open locally in a browser) used purely as a reading aid.
-
-```bash
-plcmp human_eval [-c eval/output/test-cases-sysmsg.json] [--model-a gpt-4o] [--model-b gpt-4o] [--model-a-take 1] [--model-b-take 2] [-o eval/output/human_eval] [--seed 0] [--no-shuffle] [--force]
-```
-
-Which answer appears as "A" is blind-shuffled per case (seeded and deterministic, so re-runs keep the same layout; disable with `--no-shuffle`). Re-running the command preserves any `human_verdict`/`human_notes` already filled in — and if the layout changed (different `--seed`), verdicts are remapped so they keep their meaning; `--force` regenerates from scratch.
-
-### 4.1 Calibrate the fine-tuning scorer
-
-Measures whether the **pointwise** scorer that `astft gen-td` uses to route SFT vs DPO actually agrees with human judgement.
-
-`gen-td` scores an answer *alone* and routes it against a threshold. This command runs that same scorer — imported live from the AI-Assistant-Fine-Tuning repo, never a copy — once per side of a pair, each time in isolation, then derives an `A`/`B`/`Tie` verdict from the two scores. Compare that against a human's blind verdict on the same pair to see how well the scorer tracks what people actually prefer.
-
-```bash
-plcmp calibrate [-c eval/output/test-cases-sysmsg.json] [--model-a gpt-4o] [--model-b gpt-4o] [--model-a-take 1] [--model-b-take 2] [--scorer teacher-rubric] [--tie-band 5] [-o eval/output/calibrate]
-```
+Creates the files for blind human rating of the same answer pairs. Which answer
+is shown as A is shuffled per case with a fixed seed. Re-running keeps verdicts
+already filled in, and remaps them if the layout changed.
 
 Writes to `<out-dir>/<pair>/`:
 
-- `human_feedback.yml` — blind, for the annotator to fill in. Same file `human_eval` produces.
-- `eval_answers.yml` — what the scorer said, **row-aligned** with `human_feedback.yml` so the two can be read side by side.
-- `assignment.yml` — the answer key. Keep it away from annotators.
-- `index.html` — the side-by-side reading aid.
-- `improved/<case>_<side>.md` — the scorer's `improved_answer` for each side.
+- `human_feedback.yml`: the rater fills in `human_verdict` (`A`, `B` or `Tie`) and optional `human_notes`
+- `assignment.yml`: maps displayed A/B to the real model and take. Do not give it to raters.
+- `index.html`: side-by-side viewer
 
-`eval_answers.yml` is written in **displayed frame**: `score_a` is the score of whatever the annotator saw as A, so no un-swapping is needed to compare the two files. Raw scores are always written, so a different tie band can be re-derived by hand without re-running anything.
+| Option | Default | Description |
+|---|---|---|
+| `-c, --cases` | `eval/output/test-cases-sysmsg.json` | `prepare` output |
+| `--model-a` | `gpt-4o` | Side A model, before the shuffle |
+| `--model-b` | `gpt-4o` | Side B model, before the shuffle |
+| `--model-a-take` | `1` | Side A take |
+| `--model-b-take` | `2` | Side B take |
+| `-o, --out-dir` | `eval/output/human_eval` | Output folder |
+| `--seed` | `0` | Shuffle seed |
+| `--no-shuffle` | off | A is always `--model-a` |
+| `--force` | off | Regenerate, discarding filled-in verdicts |
 
-Scores are cached on disk per (answer text, model, take, scorer), so sweeping variants or re-running after annotation costs nothing extra. Editing an answer invalidates its cache entry.
+### `plcmp calibrate`
 
-**Requirements:** the AI-Assistant-Fine-Tuning repo must sit next to this one (or set `AI_ASSISTANT_FINE_TUNING_PATH`). Only its `judging.py` leaf module is imported — no torch, no vllm.
+Scores each answer of a pair on its own with the fine-tuning repo's judge
+(`ai_assistant_fine_tuning/judging.py`), then derives an `A` / `B` / `Tie`
+verdict from the two substance scores. A difference within `--tie-band` is a
+`Tie`. Scores are cached on disk per answer, model, take and scorer.
 
-Computing the agreement itself is deliberately **not** part of this command; do that by hand or with your own tools.
+Writes to `<out-dir>/<pair>/` the same `human_feedback.yml`, `assignment.yml`
+and `index.html` as `human_eval`, plus `eval_answers.yml`: the scores and
+derived verdict, row-aligned with `human_feedback.yml` and in the order the
+rater sees.
 
-### 5. Survey
+| Option | Default | Description |
+|---|---|---|
+| `-c, --cases` | `eval/output/test-cases-sysmsg.json` | `prepare` output |
+| `--model-a` | `gpt-4o` | Side A model, before the shuffle |
+| `--model-b` | `gpt-4o` | Side B model, before the shuffle |
+| `--model-a-take` | `1` | Side A take |
+| `--model-b-take` | `2` | Side B take |
+| `--scorer-model` | fine-tuning judge's default | Teacher model for the judge |
+| `--tie-band` | `5` | Largest score difference that counts as a tie |
+| `-o, --out-dir` | `eval/output/calibrate` | Output folder |
+| `--seed` | `0` | Shuffle seed |
+| `--no-shuffle` | off | A is always `--model-a` |
+| `--force` | off | Regenerate, discarding filled-in verdicts |
+| `--concurrency` | `4` | Parallel scoring calls |
 
-Scans `eval/output/` for HTML/JSON file pairs and generates a SurveyJS `survey.json` for evaluating the responses.
+### `plcmp survey`
 
-```bash
-plcmp survey [-o eval/output]
-```
+Scans a folder for `inference` HTML/JSON outputs and writes a SurveyJS
+`survey.json` there.
 
-### 6. Analyze Survey Responses in Notebook
+| Option | Default | Description |
+|---|---|---|
+| `-o, --output-dir` | `eval/output` | Folder with `inference` outputs |
 
-Survey response analysis now lives in the notebook at `eval/survey-response-analysis.ipynb`. It loads `eval/survey-responces.json`, uses `eval/output/survey.json` for question labels, computes cross-case statistics with pandas, renders tables and charts, and exports the processed tables to `eval/notebook-output/`.
+## Other tools
 
-Open the notebook and run it top to bottom.
+- `tools/alignment_report.py`: compares a filled `human_feedback.yml` with
+  `calibrate`'s `eval_answers.yml` and/or `judge_compare`'s
+  `judge_results_<run>.yml`.
 
-## Project Structure
+  ```bash
+  uv run python tools/alignment_report.py --human <pair>/human_feedback.yml \
+    --answers <pair>/eval_answers.yml --judge judge_results_<run>.yml
+  ```
 
-```
-PLAN.md                   # Multi-phase plan: validating the fine-tuning scorer
-test.yaml                 # 19-case test set (Cyrillic-script variant)
-os6-testcases.yaml        # 10 teacher use-case clusters on kurs-sesti, Serbian Latin
-os6-testcases-cyrl.yaml   # the same 10 cases transliterated to Cyrillic
-tools/
-  alignment_report.py     # Aggregates judge/human alignment (not a plcmp command)
-eval/
-  test-cases.yml          # Test case definitions
-  output/                 # Generated outputs (HTML, JSON, survey.json)
-    human_eval/           # Human-annotation artifacts (human_feedback.yml, assignment.yml, viewer)
-    calibrate/            # Calibration artifacts (adds eval_answers.yml, improved/)
-src/plct_llm_compare/
-  plcmp.py                # CLI entrypoint
-  prepare.py              # Prepare command (fetch lesson content)
-  inference.py            # Inference command (run LLM)
-  survey.py               # Survey command (generate SurveyJS JSON)
-  judge_compare.py        # Judge compare command (A vs B with judge model)
-  calibrate.py            # Calibrate command (pointwise scorer vs human)
-  scorer_bridge.py        # Imports the fine-tuning repo's judging.py leaf module
-  human_eval.py           # Human eval command (annotation YAML + viewer)
-  human_eval_template.py  # HTML template for the side-by-side viewer
-  models.py               # Pydantic data models
-  config.py               # Configuration (API keys)
-tests/                    # Pytest suite
-```
+- `eval/survey-response-analysis-notebook.py`: notebook (percent format) that
+  loads `eval/survey-responces.json` and `eval/output/survey.json`, aggregates
+  the ratings, and writes CSV tables to `eval/results/`. Open-ended answers are
+  summarized with an OpenAI model when `OPENAI_API_KEY` is set.

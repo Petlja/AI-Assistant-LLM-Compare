@@ -2,7 +2,7 @@
 name = "plct-llm-compare"
 version = "0.1.0"
 description = "PLCT LLM Compare package."
-authors = [{ name = "Your Name", email = "you@example.com" }]
+authors = [{ name = "Jovan Maric", email = "jovan.maric@petlja.com" }]
 requires-python = ">=3.13,<4.0"
 readme = "README.md"
 classifiers = [
